@@ -30,8 +30,13 @@ import ipaddress
 import json
 import os
 import re
+import shlex
+import stat
 import subprocess
 import sys
+import time
+from itertools import islice
+from urllib.parse import urlsplit
 
 __version__ = "0.1.0"
 
@@ -48,6 +53,13 @@ MAIL = {"mail", "mailx", "s-nail", "mutt", "neomutt", "msmtp", "sendmail", "swak
 HTTP = {"curl", "wget", "http", "https", "xh"}
 MCP_SEND = re.compile(r"(^|_)(send|reply|forward|post|publish|tweet|submit)(_|$)", re.I)
 DELETERS = {"rm", "unlink", "shred"}
+FORMATTERS = re.compile(r"^(mkfs(\..+)?|mke2fs|mkswap|wipefs|blkdiscard)$")
+DISK = re.compile(r"^/dev/(sd[a-z]|hd[a-z]|vd[a-z]|xvd[a-z]|nvme\d|mmcblk\d|r?disk\d|mapper/(?!control$)|dm-\d|md\d)")
+PUBLISH = {"npm": "publish", "pnpm": "publish", "yarn": "publish", "bun": "publish", "cargo": "publish",
+           "poetry": "publish", "uv": "publish", "flit": "publish", "hatch": "publish", "twine": "upload",
+           "gem": "push", "docker": "push", "podman": "push", "helm": "push"}
+UNKNOWN = "$CLAUDE_GUARD_UNKNOWN"              # a word only known at run time (what find/xargs fill in)
+PENDING_DAYS = 7
 DELETE_FUNCS = {"shutil.rmtree", "os.remove", "os.unlink", "os.removedirs"}
 KEYWORDS = {"then", "do", "else", "elif", "if", "while", "until", "!", "{", "}", "time"}
 WRAPPERS = {"sudo", "doas", "env", "nice", "ionice", "timeout", "stdbuf", "nohup", "setsid", "command", "exec",
@@ -142,6 +154,17 @@ def repo_of(p):
     return out.strip() if out else None
 
 
+def missing(p):
+    """True only if p certainly does not exist. A folder we may not look into (sudo rm /root/x) is not "missing"."""
+    try:
+        os.lstat(p)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        return False
+    return False
+
+
 def in_dot_git(p):
     return "/.git/" in p + "/"
 
@@ -159,7 +182,8 @@ def recoverable(p):
     if rel.startswith(".."):
         return False
     lit = ":(literal)" + rel
-    return bool(git(top, "ls-files", "--", lit)) and git(top, "status", "--porcelain", "--ignored", "--", lit) == ""
+    return bool(git(top, "ls-files", "--", lit)) and git(top, "status", "--porcelain", "--ignored",
+                                                                  "--untracked-files=all", "--", lit) == ""
 
 
 def dirty(top, args=()):
@@ -186,7 +210,14 @@ class Word(str):
     """A shell word, quotes removed. .glob: it has unquoted glob or brace characters. A literal `$` is stored as
     \\x01 until variables are expanded, so '$HOME' in single quotes is never expanded."""
     glob = False
+    pattern = ""                               # the same text with the quoted glob characters masked
     start = end = 0
+
+
+GLOB_CHARS = "*?[{"
+MASK = {ord(c): chr(0xE000 + i) for i, c in enumerate(GLOB_CHARS)}
+UNMASK = {0xE000 + i: c for i, c in enumerate(GLOB_CHARS)}
+TO_GLOB = {0xE000 + i: (c if c == "{" else "[%s]" % c) for i, c in enumerate(GLOB_CHARS)}
 
 
 def split_heredocs(text):
@@ -329,12 +360,12 @@ def lex(text):
             if c in " \t" or any(text.startswith(o, i) for o in OPS):
                 break
             if c == "\\" and i + 1 < n:
-                buf.append("\x01" if text[i + 1] == "$" else text[i + 1])
+                buf.append("\x01" if text[i + 1] == "$" else text[i + 1].translate(MASK))
                 i += 2
             elif c == "'":
                 j = text.find("'", i + 1)
                 j = n if j < 0 else j
-                buf.append(text[i + 1:j].replace("$", "\x01"))
+                buf.append(text[i + 1:j].replace("$", "\x01").translate(MASK))
                 i = j + 1
             elif c == '"':
                 i += 1
@@ -343,7 +374,7 @@ def lex(text):
                         buf.append("\x01" if text[i + 1] == "$" else text[i + 1])
                         i += 2
                     else:
-                        buf.append(text[i])
+                        buf.append(text[i].translate(MASK))
                         i += 1
                 i += 1
             else:
@@ -351,8 +382,8 @@ def lex(text):
                     glob_chars = True
                 buf.append(c)
                 i += 1
-        w = Word("".join(buf))
-        w.glob, w.start, w.end = glob_chars, start, i
+        w = Word("".join(buf).translate(UNMASK))
+        w.pattern, w.glob, w.start, w.end = "".join(buf), glob_chars, start, i
         toks.append(("word", w, start, i))
     return toks
 
@@ -360,6 +391,7 @@ def lex(text):
 class Cmd:
     def __init__(self):
         self.argv, self.redirs, self.last_end = [], [], -1
+        self.paren = None                      # "(" or ")": not a command, a subshell opens or closes here
 
 
 def split_commands(toks):
@@ -384,6 +416,10 @@ def split_commands(toks):
                 i += 1
         else:
             flush()
+            if val in "()":
+                cur.paren = val
+                cmds.append(cur)
+                cur = Cmd()
         i += 1
     flush()
     return cmds
@@ -461,6 +497,8 @@ class Analyzer:
     def __init__(self, cfg, cwd, remote=False, depth=0):
         self.cfg, self.cwd, self.remote, self.depth = cfg, cwd, remote, depth
         self.cwd_known = True
+        self.others = []                       # where we may still be if an earlier `cd` failed
+        self.stack = []                        # `pushd`
         self.vars = {}
         self.found = []
 
@@ -472,6 +510,7 @@ class Analyzer:
     def child(self, remote=None):
         c = Analyzer(self.cfg, self.cwd, self.remote if remote is None else remote, self.depth + 1)
         c.cwd_known, c.vars, c.found = self.cwd_known, dict(self.vars), self.found
+        c.others, c.stack = list(self.others), list(self.stack)
         return c
 
     def abs(self, p):
@@ -497,16 +536,21 @@ class Analyzer:
 
     def paths(self, w):
         """Absolute paths a word names (globs and braces expanded), or None when they cannot be known."""
-        s = self.expand(w)
+        globbing = getattr(w, "glob", False)
+        s = self.expand(w.pattern if globbing else w)
         if s is None:
             return None
         found = []
-        for item in (brace_expand(s) if getattr(w, "glob", False) else [s]):
-            p = self.abs(item)
+        for item in (brace_expand(s) if globbing else [s]):
+            p = self.abs(item.translate(UNMASK))
             if p is None:
                 return None
-            if getattr(w, "glob", False) and re.search(r"[*?\[]", item):
-                hits = glob.glob(p)
+            if globbing and re.search(r"[*?\[]", item):
+                pattern = item.translate(TO_GLOB)
+                if not os.path.isabs(pattern):
+                    pattern = os.path.join(glob.escape(self.cwd), pattern)
+                # recursive: zsh always, and bash with globstar, go down through `**`
+                hits = list(islice(glob.iglob(pattern, recursive=True), MAX_EXPAND + 1))
                 if len(hits) > MAX_EXPAND:
                     return None
                 found += [os.path.normpath(h) for h in hits] or [p]
@@ -523,17 +567,38 @@ class Analyzer:
         subs = []
         clean = prepare(text, subs)
         frame = Frame(subs, bodies)
-        for inner in subs:
-            self.child().scan_shell(restore(inner))
+        seen, saved = set(), []
+
+        def scan_sub(k):
+            if k < len(subs) and k not in seen:
+                seen.add(k)
+                self.child().scan_shell(restore(subs[k]))
+
         for cmd in split_commands(lex(clean)):
+            if cmd.paren == "(":
+                saved.append((self.cwd, self.cwd_known, list(self.others), list(self.stack), dict(self.vars)))
+                continue
+            if cmd.paren == ")":
+                if saved:
+                    self.cwd, self.cwd_known, self.others, self.stack, self.vars = saved.pop()
+                continue
+            for w in cmd.argv + [t for _, t in cmd.redirs]:
+                for m in SUB_RE.finditer(w):
+                    scan_sub(int(m.group(1)))
             self.run(cmd, frame)
+        for k in range(len(subs)):                            # the ones inside a heredoc or a comment-like spot
+            scan_sub(k)
 
     def run(self, cmd, frame):
         argv = list(cmd.argv)
         assigns = []
-        while argv and ASSIGN.match(argv[0]):
-            assigns.append(argv.pop(0))
-        argv = unwrap(argv)
+        while argv:                                           # `while IFS= read ...`, `time A=1 rm ...`
+            before = len(argv)
+            while argv and ASSIGN.match(argv[0]):
+                assigns.append(argv.pop(0))
+            argv = unwrap(argv)
+            if len(argv) == before or not (argv and ASSIGN.match(argv[0])):
+                break
         if not argv:
             for a in assigns:
                 self.assign(a, frame)
@@ -551,14 +616,22 @@ class Analyzer:
             for a in args:
                 if ASSIGN.match(a):
                     self.assign(a, frame)
+        elif name in ("for", "select", "read", "mapfile", "readarray", "unset"):
+            for a in (args[:1] if name in ("for", "select") else positionals(args)):
+                self.vars.pop(str(a), None)                   # from here on the value is not known
         elif name == "cd":
             self.change_dir(args)
+        elif name == "pushd":
+            self.stack.append((self.cwd, self.cwd_known))
+            self.change_dir(args or ["-"])
+        elif name == "popd":
+            self.cwd, self.cwd_known = self.stack.pop() if self.stack else (self.cwd, False)
         elif name in DELETERS:
             self.check_delete(name, positionals(args))
         elif name == "find":
-            self.check_find(args)
+            self.check_find(args, frame)
         elif name == "xargs":
-            self.check_xargs(args)
+            self.check_xargs(args, frame)
         elif name == "git":
             self.check_git(args)
         elif name in SHELLS or name == "eval":
@@ -567,6 +640,10 @@ class Analyzer:
             self.check_ssh(args, body)
         elif re.match(r"^python[\d.]*$", name):
             self.check_python(args, body)
+        elif FORMATTERS.match(name):
+            self.add("R1", "`%s` wipes a disk or an image" % name)
+        elif name == "bun" and args[:1] == ["publish"]:
+            self.check_send(name, args)
         elif name in ("node", "nodejs", "deno", "bun", "perl", "ruby", "php"):
             if any(a in ("-e", "-E", "-p", "--eval", "-r") for a in args) and OTHER_DELETE.search(" ".join(args)):
                 self.add("R1", "`%s` runs inline code that deletes; this guard cannot see what" % name)
@@ -591,10 +668,16 @@ class Analyzer:
     def change_dir(self, args):
         target = positionals(args)
         if not target:
-            self.cwd, self.cwd_known = HOME, True
+            self.cwd, self.cwd_known, self.others = HOME, True, []
             return
         ps = self.paths(target[0]) if target[0] != "-" else None
         if ps and len(ps) == 1:
+            if ps[0] != MKTEMP and not ps[0].startswith(MKTEMP + "/") and not os.path.isdir(ps[0]):
+                # `cd nope; rm -rf *`: the cd fails and the rm runs right here
+                if self.cwd_known:
+                    self.others.append(self.cwd)
+            elif os.path.isabs(str(target[0])):
+                self.others = []
             self.cwd, self.cwd_known = ps[0], True
         else:
             self.cwd_known = False
@@ -605,16 +688,28 @@ class Analyzer:
         if p == MKTEMP or p.startswith(MKTEMP + "/"):
             return True
         rp = os.path.join(os.path.realpath(os.path.dirname(p)), os.path.basename(p))
-        if not os.path.lexists(rp):
+        if missing(rp):
             return True
         for d in self.cfg["free_delete_dirs"]:
-            if rp.startswith(d + "/") and os.lstat(rp).st_uid == UID:
-                return True
+            try:
+                if rp.startswith(d + "/") and os.lstat(rp).st_uid == UID:
+                    return True
+            except OSError:
+                return False
         if JUNK.search(rp) and not in_dot_git(rp):
             return True
         return recoverable(rp)
 
     def check_delete(self, name, targets):
+        here, before = self.cwd, len(self.found)
+        for where in [here] + self.others:
+            self.cwd = where
+            self.check_delete_here(name, targets)
+            if len(self.found) > before:
+                break
+        self.cwd = here
+
+    def check_delete_here(self, name, targets):
         for t in targets:
             ps = None if self.remote else self.paths(t)
             if ps is None:
@@ -626,24 +721,45 @@ class Analyzer:
                     self.add("R1", "`%s` deletes `%s`, which git cannot give back" % (name, p))
                     return
 
-    def check_find(self, args):
+    def run_inner(self, argv, token, frame):
+        """The command find -exec or xargs runs, with what they fill in marked as unknown."""
+        cmd = Cmd()
+        for a in argv:
+            new = a.replace(token, UNKNOWN) if token else str(a)
+            cmd.argv.append(a if new == a else Word(new))
+        self.child().run(cmd, frame)
+
+    def check_find(self, args, frame):
         roots = []
         for a in args:
             if a.startswith("-") or a in ("(", ")", "!"):
                 break
             roots.append(a)
-        deletes = "-delete" in args or any(
-            a in ("-exec", "-execdir", "-ok", "-okdir") and i + 1 < len(args) and os.path.basename(args[i + 1]) in DELETERS
-            for i, a in enumerate(args))
+        deletes = "-delete" in args
+        for i, a in enumerate(args):
+            if a in ("-exec", "-execdir", "-ok", "-okdir"):
+                inner = args[i + 1:]
+                end = next((k for k, x in enumerate(inner) if x == ";" or (x == "+" and k and inner[k - 1] == "{}")),
+                           len(inner))
+                inner = unwrap(inner[:end])
+                if inner and os.path.basename(inner[0]) in DELETERS:
+                    deletes = True
+                elif inner:
+                    self.run_inner(inner, "{}", frame)
         if deletes:
             self.check_delete("find -delete", roots or ["."])
 
-    def check_xargs(self, args):
-        valued, i = {"-I", "-n", "-P", "-d", "-L", "-s", "-E", "-a"}, 0
+    def check_xargs(self, args, frame):
+        valued, i, token = {"-I", "-n", "-P", "-d", "-L", "-s", "-E", "-a"}, 0, None
         while i < len(args) and args[i].startswith("-"):
+            if args[i].startswith("-I"):
+                token = args[i][2:] or (args[i + 1] if i + 1 < len(args) else None)
             i += 2 if args[i] in valued else 1
-        if i < len(args) and os.path.basename(args[i]) in DELETERS:
-            self.add("R1", "`xargs %s` deletes paths that come from a pipe; this guard cannot see which" % args[i])
+        inner = unwrap(args[i:])
+        if inner and os.path.basename(inner[0]) in DELETERS:
+            self.add("R1", "`xargs %s` deletes paths that come from a pipe; this guard cannot see which" % inner[0])
+        elif inner:
+            self.run_inner(inner if token else inner + [Word(UNKNOWN)], token, frame)
 
     def check_git(self, a):
         repo, i = self.cwd, 0
@@ -685,6 +801,11 @@ class Analyzer:
         elif verb == "push" and ("f" in short or "--force" in args or "--force-with-lease" in args or
                                  "--delete" in args or "--mirror" in args or any(x.startswith(("+", ":")) for x in pos)):
             bad = "rewrites or deletes history on the remote"
+        elif verb == "worktree" and pos[:1] == ["remove"] and ("f" in short or "--force" in args):
+            bad = "deletes a worktree with its uncommitted changes"
+        elif (verb == "reflog" and pos[:1] in (["expire"], ["delete"])) or (
+                verb == "gc" and any(x in ("--prune=now", "--prune=all") for x in args)):
+            bad = "throws away the history git keeps to undo mistakes"
         elif verb == "rm" and "--cached" not in args and ("f" in short or "--force" in args):
             self.check_delete("git rm -f", pos)
         if bad:
@@ -737,6 +858,13 @@ class Analyzer:
             return
         rp = os.path.realpath(p)
         if rp == MKTEMP or rp.startswith(MKTEMP + "/"):
+            return
+        try:
+            disk = stat.S_ISBLK(os.stat(rp).st_mode)
+        except OSError:
+            disk = False
+        if disk or DISK.match(rp):
+            self.add("R1", "%s overwrites the disk `%s`" % (how, rp))
             return
         for d in self.cfg["free_write_dirs"]:
             if rp == d or rp.startswith(d + "/"):
@@ -798,37 +926,52 @@ class Analyzer:
                (v[:1] == ["api"] and any(x in ("-X", "--method", "-f", "-F", "--field", "--raw-field", "--input")
                                          for x in args)):
                 self.add("R4", "`gh %s` publishes on GitHub" % " ".join(v))
+        words = [x for x in args if not x.startswith("-")]
+        if name in PUBLISH and "--dry-run" not in args and PUBLISH[name] in (
+                words[:1] + (words[1:2] if words[:1] in (["npm"], ["image"], ["manifest"]) else [])):
+            self.add("R4", "`%s %s` publishes to a registry" % (name, PUBLISH[name]))
         if name in HTTP:
             self.check_http(name, args)
 
     def check_http(self, name, args):
-        methods = [args[i + 1] for i, a in enumerate(args[:-1]) if a in ("-X", "--request", "--method")]
-        methods += [a[2:] for a in args if re.match(r"^-X[A-Z]+$", a)]
-        methods += [a.split("=", 1)[1] for a in args if a.startswith(("--request=", "--method="))]
-        sends = any(m.upper() in ("POST", "PUT", "PATCH", "DELETE") for m in methods) or any(
-            re.match(r"^(-d|-F|-T|--data|--form|--upload-file|--json|--post-data|--post-file|--body-data|--body-file)", a)
-            or (name == "curl" and re.match(r"^-[a-zA-Z]*[dFT]$", a)) for a in args)
-        if name in ("http", "https", "xh") and any(a in ("POST", "PUT", "PATCH", "DELETE") for a in args):
-            sends = True
-        if "-G" in args or "--get" in args:
-            sends = False
-        if not sends:
+        verbs = ("POST", "PUT", "PATCH", "DELETE")
+        methods = [a.split("=", 1)[1] for a in args if a.startswith(("--request=", "--method="))]
+        methods += [args[i + 1] for i, a in enumerate(args[:-1]) if a in ("--request", "--method")]
+        if name == "curl":
+            for i, a in enumerate(args):
+                m = re.match(r"^-[a-zA-Z#0-9]*X([A-Za-z]*)$", a)       # -X POST, -XPOST, -sXPOST, -sX POST
+                if m:
+                    methods.append(m.group(1) or "".join(args[i + 1:i + 2]))
+            sends = any(re.match(r"^(-[sSfLkvigINjnpqRlaB#0-9]*[dFT]|--data|--form|--upload-file|--json)", a) for a in args)
+            if "--get" in args or any(re.match(r"^-[a-zA-Z#]*G[a-zA-Z#]*$", a) for a in args):
+                sends = False
+            valued = {"-A", "--user-agent", "-H", "--header", "-o", "--output", "-u", "--user", "-b", "--cookie", "-e",
+                      "--referer", "-w", "--write-out", "-m", "--max-time", "-U", "-X", "--request"}
+        elif name == "wget":
+            sends = any(a.startswith(("--post-data", "--post-file", "--body-data", "--body-file")) for a in args)
+            valued = {"-O", "-o", "-U", "-T", "-t", "-P", "-e", "--header", "--user-agent", "--method"}
+        else:
+            sends = any(a in verbs or re.match(r"^[\w.\[\]-]+(:=|=(?!=)|@)", a) for a in args)
+            valued = {"-a", "--auth", "-o", "--output"}
+        if not sends and not any(m.upper() in verbs for m in methods):
             return
-        valued = {"-A", "--user-agent", "-H", "--header", "-o", "--output", "-u", "--user", "-b", "--cookie", "-e",
-                  "--referer", "-w", "--write-out", "-m", "--max-time", "-U", "-O"}
         skip = {i + 1 for i, a in enumerate(args) if a in valued}
         for i, a in enumerate(args):
-            if i in skip or a.startswith(("-", "@", "/")) or a in ("POST", "PUT", "PATCH", "DELETE", "GET"):
+            if a.startswith("--url="):
+                a = a[6:]
+            elif i in skip or a.startswith(("-", "@", "/")) or a in verbs or a == "GET":
                 continue
             url = self.expand(a)
             if url is None:
                 self.add("R4", "`%s` sends data to a destination this guard cannot resolve (%s)" % (name, restore(a)[:60]))
                 return
-            looks = re.match(r"^[a-z][a-z0-9+.-]*://", url) or re.match(r"^[\w.-]+\.[a-z]{2,}(?=[:/]|$)|^localhost|^\d+\.\d+\.\d+\.\d+", url)
-            if not looks:
+            if not (re.match(r"(?i)^[a-z][a-z0-9+.-]*://", url) or re.match(
+                    r"(?i)^([\w.-]+\.[a-z]{2,}(?=[:/?]|$)|localhost|\d+\.\d+\.\d+\.\d+)", url)):
                 continue
-            host = (re.sub(r"^[a-z][a-z0-9+.-]*://", "", url, flags=re.I).split("/")[0].split("@")[-1]).rsplit(":", 1)[0] \
-                if not url.startswith("[") else url.split("]")[0].lstrip("[")
+            try:
+                host = urlsplit(url if "://" in url else "//" + url).hostname or ""
+            except ValueError:
+                host = "?"
             if not self.host_ok(host):
                 self.add("R4", "`%s` sends data to %s" % (name, host[:80]))
                 return
@@ -843,6 +986,8 @@ class Analyzer:
                 code = restore(args[i + 1])
                 break
             if a == "-m":
+                if args[i + 1:i + 3] == ["twine", "upload"]:
+                    self.check_send("twine", args[i + 2:])
                 return
             if a in ("-W", "-X", "-Q"):
                 i += 2
@@ -1055,7 +1200,10 @@ def has_ok(cfg, payload, code, per_session):
 def names_pending_code(cfg, text):
     """The model writing, in a tool call, a code the guard handed out: the human types it, nobody else."""
     try:
-        pending = {x.split("_")[-1] for x in os.listdir(cfg["state_dir"]) if x.startswith("pend_")}
+        oldest = time.time() - PENDING_DAYS * 86400
+        with os.scandir(cfg["state_dir"]) as entries:
+            pending = {e.name.split("_")[-1] for e in entries
+                       if e.name.startswith("pend_") and e.stat().st_mtime > oldest}
     except OSError:
         return None
     for m in re.finditer(r"(?<![0-9A-Za-z])[0-9a-fA-F]{6}(?![0-9A-Za-z])", text):
@@ -1135,7 +1283,7 @@ def main(argv=None):
         return 0
     if argv[:1] == ["--print-settings"]:
         snippet = json.loads(json.dumps(SETTINGS_SNIPPET))
-        snippet["hooks"]["PreToolUse"][0]["hooks"][0]["command"] = "python3 " + os.path.realpath(__file__)
+        snippet["hooks"]["PreToolUse"][0]["hooks"][0]["command"] = "python3 " + shlex.quote(os.path.realpath(__file__))
         print(json.dumps(snippet, indent=2))
         return 0
     if argv[:1] == ["--check"]:
