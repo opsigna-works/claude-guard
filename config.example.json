@@ -1,0 +1,7 @@
+{
+  "free_write_dirs": ["/tmp", "/var/tmp", "/dev", "/proc", "~/.claude", "~/.cache", "~/scratch"],
+  "free_delete_dirs": ["/tmp", "/var/tmp"],
+  "allowed_hosts": ["api.my-company.example"],
+  "guard_git_push": true,
+  "state_dir": "~/.cache/claude-guard"
+}
