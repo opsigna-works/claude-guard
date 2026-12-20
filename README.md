@@ -121,6 +121,3 @@ python3 -m unittest discover -s tests
 The tests build throw-away git repositories under the system temp directory and use no network. `test_probes.py`
 holds the commands a review used to try to get past the guard.
 
-## License
-
-MIT
