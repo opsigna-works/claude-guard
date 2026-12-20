@@ -7,18 +7,19 @@ One file, Python standard library only, no install step.
 
 | Rule | Blocks |
 |---|---|
-| **R1** irrecoverable deletion | `rm`, `unlink`, `shred`, `find -delete`, `git clean -f`, `git reset --hard` / `checkout --` / `restore` on a dirty tree, `git stash drop`, `git branch -D`, force-push, Python `shutil.rmtree` / `os.remove` / `Path.unlink` ... of anything git cannot give back |
+| **R1** irrecoverable deletion | `rm`, `unlink`, `shred`, `find -delete`, `git clean -f`, `git reset --hard` / `checkout --` / `restore` on a dirty tree, `git stash drop`, `git branch -D`, force-push, Python `shutil.rmtree` / `os.remove` / `Path.unlink` ... of anything git cannot give back; formatting or overwriting a disk (`mkfs`, `dd of=/dev/sda`) |
 | **R2** unversioned writes | `Write` / `Edit` / `NotebookEdit` and shell redirections, `tee`, `cp`, `mv`, `sed -i`, `dd of=` ... into a folder that is **not inside any git repository** |
-| **R4** third parties | mail clients, `curl`/`wget` sending data to a non-local host, `gh pr\|issue\|release ... create/comment/merge...`, `git push`, MCP tools named `send` / `post` / `publish` ... |
+| **R4** third parties | mail clients, `curl`/`wget` sending data to a non-local host, `gh pr\|issue\|release ... create/comment/merge...`, `git push`, `npm publish` / `twine upload` / `docker push` and the like, MCP tools named `send` / `post` / `publish` ... |
 
 Free without asking: anything that does not exist yet; files git tracks and has no changes in (git gives
 them back); `__pycache__`; scratch space such as `/tmp` (files you own); a directory the same command made
-with `mktemp`; anything inside a git repository (for writes); loopback and private-network hosts.
+with `mktemp` (or Python code with `tempfile`); anything inside a git repository, or a folder the same command
+turns into one with `git init` / `git clone` (for writes); loopback and private-network hosts.
 
 ## Install
 
 ```sh
-git clone <this repo> ~/claude-guard
+git clone https://github.com/opsigna-works/claude-guard ~/claude-guard
 python3 ~/claude-guard/claude_guard.py --print-settings
 ```
 
@@ -30,7 +31,10 @@ Paste the printed JSON into `~/.claude/settings.json` (or a project's `.claude/s
   "hooks": [{"type": "command", "command": "python3 /home/you/claude-guard/claude_guard.py"}]}]}}
 ```
 
-Needs Python 3.8+ and `git` on the PATH. Try it without Claude:
+Needs Linux or macOS, Python 3.8+ and `git` on the PATH. It does not work on Windows (WSL counts as Linux). The
+tests have been run on Linux only (Python 3.8, 3.12 and 3.14); nobody has tried it on macOS yet.
+
+Try it without Claude:
 
 ```sh
 python3 claude_guard.py --check 'rm -rf ~/Documents'      # prints what it would block, exit 1 if anything
@@ -53,6 +57,12 @@ the model repeats the call.
 - A tool call that contains a code the guard has handed out is denied, and so is `tmux send-keys` /
   `claude --resume` together with an `OK <code>`: the model has no business typing your approval for you.
 
+**Which Claude Code this works with.** Blocking uses the documented hook interface. Recognising *your* OK does
+not: it reads fields of the session transcript (`origin.kind`, `promptSource`) that Anthropic does not document
+and may change. They were checked in the terminal CLI, version 2.1.353; the desktop app, the web version, the IDE
+extensions and `claude -p` have not been checked. Where the fields are missing the guard still blocks, but no OK is
+ever accepted: run the command yourself in a terminal, or start a session with `CLAUDE_GUARD=0`.
+
 ## Configuration
 
 Optional JSON, read from `$CLAUDE_GUARD_CONFIG`, else `~/.config/claude-guard/config.json`
@@ -70,17 +80,32 @@ Optional JSON, read from `$CLAUDE_GUARD_CONFIG`, else `~/.config/claude-guard/co
 
 ## What it sees, and what it does not
 
-It **reads** what a command says; it never runs it. It looks through `sudo`/`env`/`nice`/`timeout`, `bash -c`,
-`eval`, `ssh host '...'`, `$( )` and backticks, heredocs, `&&`/`;`/pipes/subshells, `cd`, simple `VAR=...`
-assignments, globs and `{a,b}`, `xargs rm`, `find -exec rm`, and Python code given with `-c`, on stdin or as a
-`script.py` (parsed with `ast`; a delete of a path only known at run time is treated as unsafe).
+It **reads** what a command says; it never runs it. It looks through:
 
-A path it cannot resolve (an unset variable, the output of a command) is treated as "cannot see" and a
-**deletion** of it is denied. Write the full path, or get an OK.
+- `sudo`, `env`, `nice`, `timeout`, `time`, `flock`; `bash -c`, `eval`, `ssh host '...'`; `$( )` and backticks;
+  heredocs, `<<<` and `echo '...' | bash`; `&&`, `;`, pipes and subshells
+- `cd` / `pushd`, also when the `cd` fails or may not have run (`cd nope; rm -rf *` is checked where you really are)
+- simple `VAR=...` assignments, globs (also `**`) and `{a,b}`
+- the command that `find -exec` and `xargs` run
+- Python given with `-c`, on stdin or as a `script.py`, parsed with `ast`, including the commands it starts with
+  `subprocess` / `os.system`
 
-Not seen, on purpose or for lack of effort: shell scripts run from a file, `make`/`npm run` targets, other
-languages' scripts (a keyword scan only for `node -e`, `perl -e`, ...), `rsync`/`tar -x`/`unzip`, what a
-Python program does with a path built at run time, anything that happens inside another program.
+A path it cannot resolve (an unset variable, the output of a command, a Python variable) is treated as "cannot
+see" and a **deletion** of it is denied. Write the full path, or get an OK.
+
+Not seen, on purpose or for lack of effort:
+
+- **overwriting**: `> file`, `mv a b` or `truncate` on a file inside a git repository pass, even if it had
+  uncommitted changes
+- shell scripts run from a file, `curl ... | bash`, `make` / `npm run` targets, anything inside another program
+- other languages: only a keyword scan of `node -e`, `perl -e`, `ruby -e`, `php -r`
+- copies to other machines: `scp`, `rsync`, `sftp`, `nc`, `aws s3`, `rclone`; also `rsync --delete`
+- files written by `tar -x`, `unzip`, `make install`
+- deletions in databases, containers or cloud accounts (`DROP TABLE`, `docker volume rm`, `terraform destroy`)
+
+**What to expect.** Replaying about 6,000 shell commands from one person's real sessions, it stopped a little over 1%
+of them. The most common reason was a Python script that deletes a path held in a variable, harmless or not: if you
+run such a script often, that is the one that will get on your nerves.
 
 **It protects against carelessness, not against a model that wants to get around it.** Same user, same uid:
 a determined agent can split a command, write its own binary, or edit this file. Treat it as a seat belt, not
@@ -93,7 +118,8 @@ blocks your work.
 python3 -m unittest discover -s tests
 ```
 
-The tests build throw-away git repositories under the system temp directory and use no network.
+The tests build throw-away git repositories under the system temp directory and use no network. `test_probes.py`
+holds the commands a review used to try to get past the guard.
 
 ## License
 

@@ -31,10 +31,12 @@ import json
 import os
 import re
 import shlex
+import signal
 import stat
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from itertools import islice
 from urllib.parse import urlsplit
 
@@ -45,6 +47,7 @@ UID = os.getuid()
 MKTEMP = "/tmp/.claude-guard-mktemp"      # stand-in for "a directory this very command created with mktemp"
 MAX_TAIL = 6_000_000                       # bytes of the transcript's end that are read
 MAX_DEPTH = 4                              # nesting of bash -c / eval / $( )
+GLOB_SECONDS = 5                           # a glob that takes longer to expand is "cannot see" too
 MAX_EXPAND = 500                           # globs/braces that expand to more than this are "cannot see"
 EDIT_TOOLS = {"Write", "Edit", "MultiEdit", "NotebookEdit"}
 SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
@@ -61,16 +64,22 @@ PUBLISH = {"npm": "publish", "pnpm": "publish", "yarn": "publish", "bun": "publi
 UNKNOWN = "$CLAUDE_GUARD_UNKNOWN"              # a word only known at run time (what find/xargs fill in)
 PENDING_DAYS = 7
 DELETE_FUNCS = {"shutil.rmtree", "os.remove", "os.unlink", "os.removedirs"}
-KEYWORDS = {"then", "do", "else", "elif", "if", "while", "until", "!", "{", "}", "time"}
+TEMP_FUNCS = {"tempfile." + f for f in ("mkstemp", "mkdtemp", "NamedTemporaryFile", "TemporaryDirectory")}
+KEYWORDS = {"then", "do", "else", "elif", "if", "while", "until", "!", "{", "}"}
+OPENERS, CLOSERS = {"if", "while", "until", "for", "select", "case"}, {"fi", "done", "esac"}
 WRAPPERS = {"sudo", "doas", "env", "nice", "ionice", "timeout", "stdbuf", "nohup", "setsid", "command", "exec",
-            "builtin", "busybox"}
-WRAPPER_VALUE_FLAGS = {"sudo": {"-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-U"}, "doas": {"-u", "-C"},
-                       "env": {"-u", "-C", "-S"}, "nice": {"-n"}, "ionice": {"-c", "-n", "-p"},
-                       "timeout": {"-k", "-s"}, "stdbuf": {"-i", "-o", "-e"}}
+            "builtin", "busybox", "time", "flock"}
+WRAPPER_VALUE_FLAGS = {"sudo": {"-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-U", "--user", "--group", "--host",
+                                "--prompt", "--chdir", "--chroot", "--other-user"},
+                       "doas": {"-u", "-C"}, "env": {"-u", "-C", "--unset", "--chdir"},
+                       "nice": {"-n", "--adjustment"}, "ionice": {"-c", "-n", "-p", "--class", "--classdata"},
+                       "timeout": {"-k", "-s", "--kill-after", "--signal"}, "stdbuf": {"-i", "-o", "-e"},
+                       "time": {"-f", "-o", "--format", "--output"}, "flock": {"-w", "-E", "--timeout"}}
 SSH_VALUE_FLAGS = {"-p", "-i", "-l", "-o", "-F", "-J", "-L", "-R", "-D", "-b", "-c", "-e", "-m", "-O", "-Q",
                    "-S", "-W", "-w", "-E", "-B", "-I"}
 PY_DELETE = re.compile(r"\brmtree\s*\(|\bos\.(?:remove|unlink|removedirs)\s*\(|\.unlink\s*\(")
-OTHER_DELETE = re.compile(r"\bunlink\b|\brmtree\b|\brmSync\b|\bunlinkSync\b|\bFile\.delete\b|\brm_rf\b|\bFileUtils\.rm")
+OTHER_DELETE = re.compile(r"\bunlink\b|\brmtree\b|\brmSync\b|\bunlinkSync\b|\bFile\.delete\b|\brm_rf\b|\bFileUtils\.rm"
+                          r"|\.rm(dir)?\s*\(|\brm\s+-")
 INJECT = re.compile(r"\btmux\b[^\n;&|]*\bsend(?:-keys)?\b|\bclaude\b[^\n;&|]*\s(?:-r|--resume|-c|--continue)\b")
 OK_TEXT = re.compile(r"(?mi)^\s*OK[ :]+`?[0-9a-f]{6}\b")
 FOREIGN_BLOCKS = "pasted_content|system-reminder|cross-session-message|task-notification"
@@ -391,6 +400,7 @@ def lex(text):
 class Cmd:
     def __init__(self):
         self.argv, self.redirs, self.last_end = [], [], -1
+        self.after = ""                        # the operator in front: && || | ; ...
         self.paren = None                      # "(" or ")": not a command, a subshell opens or closes here
 
 
@@ -420,6 +430,7 @@ def split_commands(toks):
                 cur.paren = val
                 cmds.append(cur)
                 cur = Cmd()
+            cur.after = val
         i += 1
     flush()
     return cmds
@@ -463,8 +474,10 @@ def unwrap(argv):
             flag = argv.pop(0)
             if flag in valued and argv:
                 argv.pop(0)
-        if base == "timeout" and argv:
-            argv.pop(0)                                       # the duration
+        if base in ("timeout", "flock") and argv:
+            argv.pop(0)                                       # the duration, the lock file
+            if base == "flock" and argv[:1] == ["-c"]:
+                argv.insert(0, "sh")
     return argv
 
 
@@ -480,6 +493,40 @@ def positionals(args):
 
 def short_flags(args):
     return "".join(a[1:] for a in args if re.match(r"^-[A-Za-z]+$", a))
+
+
+def drop_values(args, flags):
+    """args without these flags and the value that follows each."""
+    out, i = [], 0
+    while i < len(args):
+        if args[i] in flags:
+            i += 2
+            continue
+        out.append(args[i])
+        i += 1
+    return out
+
+
+class TooSlow(Exception):
+    pass
+
+
+@contextmanager
+def time_limit(seconds):
+    def stop(*_):
+        raise TooSlow()
+
+    try:
+        old = signal.signal(signal.SIGALRM, stop)
+    except ValueError:                                        # not in the main thread: no limit
+        yield
+        return
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
 
 
 def restore(s):
@@ -501,6 +548,10 @@ class Analyzer:
         self.stack = []                        # `pushd`
         self.vars = {}
         self.found = []
+        self.new_repos = []                    # folders this command turns into repositories (git init / clone)
+        # `[ -d x ] && cd x; rm ...`, `if ...; then D=a; fi`: it may not have happened. Once that part ends, the
+        # variable is not known and the old folder is still a possible one.
+        self.conditional, self.maybe_vars, self.maybe_dirs = False, set(), []
 
     # -- bookkeeping
 
@@ -510,8 +561,14 @@ class Analyzer:
     def child(self, remote=None):
         c = Analyzer(self.cfg, self.cwd, self.remote if remote is None else remote, self.depth + 1)
         c.cwd_known, c.vars, c.found = self.cwd_known, dict(self.vars), self.found
-        c.others, c.stack = list(self.others), list(self.stack)
+        c.others, c.stack, c.new_repos = list(self.others), list(self.stack), self.new_repos
         return c
+
+    def settle(self):
+        for name in self.maybe_vars:
+            self.vars.pop(name, None)
+        self.others += [d for d in self.maybe_dirs if d != self.cwd and d not in self.others]
+        self.maybe_vars, self.maybe_dirs = set(), []
 
     def abs(self, p):
         if os.path.isabs(p):
@@ -550,7 +607,11 @@ class Analyzer:
                 if not os.path.isabs(pattern):
                     pattern = os.path.join(glob.escape(self.cwd), pattern)
                 # recursive: zsh always, and bash with globstar, go down through `**`
-                hits = list(islice(glob.iglob(pattern, recursive=True), MAX_EXPAND + 1))
+                try:
+                    with time_limit(GLOB_SECONDS):
+                        hits = list(islice(glob.iglob(pattern, recursive=True), MAX_EXPAND + 1))
+                except TooSlow:
+                    return None
                 if len(hits) > MAX_EXPAND:
                     return None
                 found += [os.path.normpath(h) for h in hits] or [p]
@@ -567,7 +628,7 @@ class Analyzer:
         subs = []
         clean = prepare(text, subs)
         frame = Frame(subs, bodies)
-        seen, saved = set(), []
+        seen, saved, depth, last, array = set(), [], 0, None, None
 
         def scan_sub(k):
             if k < len(subs) and k not in seen:
@@ -576,20 +637,52 @@ class Analyzer:
 
         for cmd in split_commands(lex(clean)):
             if cmd.paren == "(":
+                if last and last.argv and re.match(r"^\w+\+?=$", last.argv[-1]) and not cmd.after:
+                    array = last.argv[-1].rstrip("+=")        # a=(x y): not a subshell
                 saved.append((self.cwd, self.cwd_known, list(self.others), list(self.stack), dict(self.vars)))
                 continue
             if cmd.paren == ")":
                 if saved:
                     self.cwd, self.cwd_known, self.others, self.stack, self.vars = saved.pop()
+                if array:
+                    self.vars.pop(array, None)
+                    array = None
                 continue
+            chained, closed = cmd.after in ("&&", "||"), False
+            for w in cmd.argv:
+                if w in OPENERS:
+                    depth += 1
+                elif w in CLOSERS:
+                    depth, closed = max(0, depth - 1), True
+                elif w not in KEYWORDS:
+                    break
+                if w in ("else", "elif"):
+                    self.settle()
+                if w in ("for", "select", "case"):
+                    break
+            if depth == 0 and (closed or not chained):
+                self.settle()
+            self.conditional = depth > 0 or chained
             for w in cmd.argv + [t for _, t in cmd.redirs]:
                 for m in SUB_RE.finditer(w):
                     scan_sub(int(m.group(1)))
-            self.run(cmd, frame)
+            self.run(cmd, frame, last if cmd.after in ("|", "|&") else None)
+            last = cmd
         for k in range(len(subs)):                            # the ones inside a heredoc or a comment-like spot
             scan_sub(k)
 
-    def run(self, cmd, frame):
+    @staticmethod
+    def heredoc_of(cmd, frame):
+        body = None
+        for op, target in cmd.redirs:
+            m = HD_RE.match(target)
+            if op == "<" and m and int(m.group(1)) < len(frame.bodies):
+                body = frame.bodies[int(m.group(1))]
+            elif op == "<<<":
+                body = restore(target)
+        return body
+
+    def run(self, cmd, frame, feeder=None):
         argv = list(cmd.argv)
         assigns = []
         while argv:                                           # `while IFS= read ...`, `time A=1 rm ...`
@@ -606,13 +699,16 @@ class Analyzer:
             return
         self.check_redirects(cmd)
         name, args = os.path.basename(argv[0]), argv[1:]
-        body = None
-        for op, target in cmd.redirs:
-            m = HD_RE.match(target)
-            if op == "<" and m and int(m.group(1)) < len(frame.bodies):
-                body = frame.bodies[int(m.group(1))]
+        body = self.heredoc_of(cmd, frame)
+        if body is None and feeder and feeder.argv:           # echo '...' | bash, cat <<EOF | bash
+            if feeder.argv[0] in ("echo", "printf"):
+                body = restore(" ".join(feeder.argv[1:]))
+            elif feeder.argv[0] == "cat":
+                body = self.heredoc_of(feeder, frame)
 
-        if name in ("export", "declare", "local", "readonly", "typeset"):
+        if re.match(r"^\w+\+=", argv[0]):                      # D+=x
+            self.vars.pop(argv[0].split("+=", 1)[0], None)
+        elif name in ("export", "declare", "local", "readonly", "typeset"):
             for a in args:
                 if ASSIGN.match(a):
                     self.assign(a, frame)
@@ -653,6 +749,12 @@ class Analyzer:
 
     def assign(self, a, frame):
         name, value = a.split("=", 1)
+        old = self.vars.get(name)
+        self.assign_value(name, value, frame)
+        if self.conditional and old is not None and self.vars.get(name) != old:
+            self.maybe_vars.add(name)
+
+    def assign_value(self, name, value, frame):
         m = SUB_RE.fullmatch(value.strip("\"'"))
         if m and int(m.group(1)) < len(frame.subs):
             inner = frame.subs[int(m.group(1))].split()
@@ -666,6 +768,8 @@ class Analyzer:
             self.vars[name] = v
 
     def change_dir(self, args):
+        if self.conditional and self.cwd_known:
+            self.maybe_dirs += [self.cwd] + self.others
         target = positionals(args)
         if not target:
             self.cwd, self.cwd_known, self.others = HOME, True, []
@@ -731,6 +835,9 @@ class Analyzer:
 
     def check_find(self, args, frame):
         roots = []
+        args = list(args)
+        while args and re.match(r"^-([HLP]|O\d*|D)$", args[0]):
+            args = args[2 if args[0] == "-D" else 1:]
         for a in args:
             if a.startswith("-") or a in ("(", ")", "!"):
                 break
@@ -746,6 +853,9 @@ class Analyzer:
                     deletes = True
                 elif inner:
                     self.run_inner(inner, "{}", frame)
+        names = [args[i + 1] for i, a in enumerate(args[:-1]) if a == "-name"]
+        if names and all(JUNK.search(n) for n in names) and not any(a in ("-o", "-or", "!", "-not", ",") for a in args):
+            deletes = False                                   # find . -name __pycache__ -exec rm -rf {} +
         if deletes:
             self.check_delete("find -delete", roots or ["."])
 
@@ -807,7 +917,16 @@ class Analyzer:
                 verb == "gc" and any(x in ("--prune=now", "--prune=all") for x in args)):
             bad = "throws away the history git keeps to undo mistakes"
         elif verb == "rm" and "--cached" not in args and ("f" in short or "--force" in args):
+            here, self.cwd = self.cwd, repo
             self.check_delete("git rm -f", pos)
+            self.cwd = here
+        elif verb in ("init", "clone") and not self.remote:
+            pos = positionals(drop_values(args, {"-b", "--initial-branch", "--template", "--separate-git-dir", "--depth",
+                                                 "-o", "--origin", "--branch", "-c", "--config", "--reference", "-j"}))
+            if verb == "clone":
+                pos = pos[1:2] or [Word(re.sub(r"\.git/?$", "", p).rstrip("/").split("/")[-1].split(":")[-1]) for p in pos]
+            for p in (self.paths(pos[0]) or [] if pos else [repo] if verb == "init" else []):
+                self.new_repos.append(os.path.realpath(p))
         if bad:
             self.add("R1", "`git %s` %s" % (verb, bad))
         if verb == "push" and self.cfg["guard_git_push"] and "--dry-run" not in args and "n" not in short:
@@ -866,7 +985,7 @@ class Analyzer:
         if disk or DISK.match(rp):
             self.add("R1", "%s overwrites the disk `%s`" % (how, rp))
             return
-        for d in self.cfg["free_write_dirs"]:
+        for d in self.cfg["free_write_dirs"] + self.new_repos:
             if rp == d or rp.startswith(d + "/"):
                 return
         folder = existing_dir(os.path.dirname(rp))
@@ -920,18 +1039,27 @@ class Analyzer:
         if name == "kdeconnect-cli" and any(a.startswith("--send-sms") or a == "--reply" for a in args):
             self.add("R4", "`kdeconnect-cli` sends an SMS")
         if name == "gh":
+            args = drop_values(args, {"-R", "--repo", "--hostname"})
             v = [x for x in args if not x.startswith("-")][:2]
             verbs = ("create", "comment", "edit", "review", "merge", "close", "reopen", "delete", "upload", "rename")
             if (len(v) == 2 and v[0] in ("pr", "issue", "release", "gist", "discussion", "repo") and v[1] in verbs) or \
-               (v[:1] == ["api"] and any(x in ("-X", "--method", "-f", "-F", "--field", "--raw-field", "--input")
-                                         for x in args)):
+               (v[:1] == ["api"] and self.gh_api_writes(args)):
                 self.add("R4", "`gh %s` publishes on GitHub" % " ".join(v))
-        words = [x for x in args if not x.startswith("-")]
+        words = [x for x in drop_values(args, {"-w", "--workspace", "--prefix", "-C", "--filter", "--registry", "--config",
+                                               "--context", "-H", "--host", "-l", "--log-level"}) if not x.startswith("-")]
         if name in PUBLISH and "--dry-run" not in args and PUBLISH[name] in (
                 words[:1] + (words[1:2] if words[:1] in (["npm"], ["image"], ["manifest"]) else [])):
             self.add("R4", "`%s %s` publishes to a registry" % (name, PUBLISH[name]))
         if name in HTTP:
             self.check_http(name, args)
+
+    @staticmethod
+    def gh_api_writes(args):
+        for i, a in enumerate(args):
+            m = re.match(r"^(?:-X|--method)(?:=?(\w+))?$", a)
+            if m:
+                return (m.group(1) or "".join(args[i + 1:i + 2])).upper() != "GET"
+        return any(re.match(r"^(-[fF]|--(raw-)?field|--input)", a) for a in args)
 
     def check_http(self, name, args):
         verbs = ("POST", "PUT", "PATCH", "DELETE")
@@ -1029,9 +1157,66 @@ class Analyzer:
                     self.add("R4", "Python sends mail (smtplib)")
         if "smtplib" in alias.values():
             self.add("R4", "Python sends mail (smtplib)")
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Call):
-                self.python_call(node, alias)
+        calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call)]
+        known = self.cwd_known
+        if any(self.dotted(n.func, alias) == "os.chdir" for n in calls):
+            self.cwd_known = False                            # relative paths: cannot see
+        shared = {n for s in ast.walk(tree) if isinstance(s, (ast.Global, ast.Nonlocal)) for n in s.names}
+        self.python_scope(tree, alias, set(), shared)
+        self.cwd_known = known
+
+    def python_scope(self, scope, alias, outer, shared):
+        """Check the calls of one module or function body, and then those of the functions inside it."""
+        nodes, inner, todo = [], [], list(ast.iter_child_nodes(scope))
+        while todo:
+            n = todo.pop()
+            nodes.append(n)
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                inner.append(n)
+            else:
+                todo += ast.iter_child_nodes(n)
+        good, bad = self.python_temps(nodes, alias)
+        temps = ((outer - bad) | (good - bad)) - shared
+        for n in sorted((n for n in nodes if isinstance(n, ast.Call)), key=lambda n: (n.lineno, n.col_offset)):
+            self.python_call(n, alias, temps)
+        for f in inner:
+            self.python_scope(f, alias, temps, shared)
+
+    def python_temps(self, nodes, alias):
+        """Names bound to something tempfile made (the code may delete those), and names bound to anything else."""
+        good, bad = set(), set()
+
+        def bind(target, value):
+            made = isinstance(value, ast.Call) and self.dotted(value.func, alias) in TEMP_FUNCS
+            if made and isinstance(target, ast.Tuple) and len(target.elts) == 2:         # fd, tmp = mkstemp()
+                target = target.elts[1]
+            for n in ast.walk(target):
+                if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+                    (good if made else bad).add(n.id)
+
+        for n in nodes:
+            if isinstance(n, ast.Assign):
+                for t in n.targets:
+                    bind(t, n.value)
+            elif isinstance(n, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)):
+                bind(n.target, None if isinstance(n, ast.AugAssign) else n.value)
+            elif isinstance(n, (ast.For, ast.AsyncFor, ast.comprehension)):
+                bind(n.target, None)
+            elif isinstance(n, ast.withitem) and n.optional_vars is not None:
+                bind(n.optional_vars, n.context_expr)
+            elif isinstance(n, ast.arg):
+                bad.add(n.arg)
+        return good, bad
+
+    def is_temp(self, node, alias, temps):
+        if isinstance(node, ast.Attribute) and node.attr == "name":                      # NamedTemporaryFile().name
+            node = node.value
+        if isinstance(node, ast.Call) and self.dotted(node.func, alias) == "os.path.join" and node.args:
+            rest = [self.literal(a) for a in node.args[1:]]
+            if any(x is None or x.startswith("/") or ".." in x for x in rest):
+                return False
+            node = node.args[0]
+        return isinstance(node, ast.Name) and node.id in temps
 
     @staticmethod
     def dotted(node, alias):
@@ -1050,7 +1235,21 @@ class Analyzer:
             return node.value
         return None
 
-    def python_call(self, node, alias):
+    def template(self, node):
+        """A string expression with the parts only known at run time marked as UNKNOWN; None if it is all unknown."""
+        if isinstance(node, ast.JoinedStr):
+            return "".join(self.literal(v) or UNKNOWN for v in node.values)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Mod)):
+            left, right = self.template(node.left), self.template(node.right)
+            if isinstance(node.op, ast.Mod):
+                return None if left is None else re.sub(r"%[a-z]", lambda _: UNKNOWN, left)
+            return None if left is None and right is None else (left or UNKNOWN) + (right or UNKNOWN)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "format":
+            left = self.literal(node.func.value)
+            return None if left is None else re.sub(r"\{[^{}]*\}", lambda _: UNKNOWN, left)
+        return self.literal(node)
+
+    def python_call(self, node, alias, temps=()):
         name = self.dotted(node.func, alias) or ""
         first = node.args[0] if node.args else None
         method = node.func.attr if isinstance(node.func, ast.Attribute) else None
@@ -1062,7 +1261,10 @@ class Analyzer:
                 recv = node.func.value
                 if isinstance(recv, ast.Call) and recv.args and (self.dotted(recv.func, alias) or "").endswith("Path"):
                     target = self.literal(recv.args[0])
-            if target is None:
+            subject = first if name in DELETE_FUNCS else node.func.value
+            if target is None and self.is_temp(subject, alias, temps):
+                pass
+            elif target is None:
                 self.add("R1", "Python deletes a path decided at run time (`%s`)" % (name or "unlink"))
             else:
                 p = self.abs(os.path.expanduser(target))
@@ -1083,13 +1285,18 @@ class Analyzer:
                     self.check_write(p, "Python `open(..., %r)`" % mode)
         elif name in ("os.system", "subprocess.run", "subprocess.call", "subprocess.check_call",
                       "subprocess.check_output", "subprocess.Popen") and first is not None:
-            text = self.literal(first)
-            if text is None and isinstance(first, (ast.List, ast.Tuple)):
-                items = [self.literal(e) for e in first.elts]
-                if items and all(x is not None for x in items):
-                    text = " ".join("'%s'" % x.replace("'", "'\\''") for x in items)
+            text = self.template(first)
+            if isinstance(first, (ast.List, ast.Tuple)):
+                items = [self.template(e) or UNKNOWN for e in first.elts]
+                text = " ".join('"%s"' % x.replace('"', '\\"') if UNKNOWN in x else shlex.quote(x) for x in items)
             if text:
-                self.child().scan_shell(text)
+                c = self.child()
+                for kw in node.keywords:
+                    if kw.arg == "cwd" and not (isinstance(kw.value, ast.Constant) and kw.value.value is None):
+                        p = self.literal(kw.value)
+                        p = self.abs(os.path.expanduser(p)) if p else None
+                        c.cwd, c.cwd_known, c.others = p or c.cwd, p is not None, []
+                c.scan_shell(text)
 
 
 # ---------------------------------------------------------------- the call
