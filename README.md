@@ -9,7 +9,7 @@ One file, Python standard library only, no install step.
 |---|---|
 | **R1** irrecoverable deletion | `rm`, `unlink`, `shred`, `find -delete`, `git clean -f`, `git reset --hard` / `checkout --` / `restore` on a dirty tree, `git stash drop`, `git branch -D`, force-push, Python `shutil.rmtree` / `os.remove` / `Path.unlink` ... of anything git cannot give back |
 | **R2** unversioned writes | `Write` / `Edit` / `NotebookEdit` and shell redirections, `tee`, `cp`, `mv`, `sed -i`, `dd of=` ... into a folder that is **not inside any git repository** |
-| **R4** third parties | mail clients, `curl`/`wget` sending data to a non-local host, `gh pr|issue|release ... create/comment/merge...`, `git push`, MCP tools named `send` / `post` / `publish` ... |
+| **R4** third parties | mail clients, `curl`/`wget` sending data to a non-local host, `gh pr\|issue\|release ... create/comment/merge...`, `git push`, MCP tools named `send` / `post` / `publish` ... |
 
 Free without asking: anything that does not exist yet; files git tracks and has no changes in (git gives
 them back); `__pycache__`; scratch space such as `/tmp` (files you own); a directory the same command made
